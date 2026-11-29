@@ -25,8 +25,18 @@ public sealed class ChampionPreferenceStore(string? path = null)
 
     public void Save(ChampionPreferences preferences)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        File.WriteAllText(_path, JsonSerializer.Serialize(preferences));
+        // Atomic write + swallow IO failures: a full disk or antivirus lock must not
+        // crash the app mid-game.
+        var temp = _path + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+            File.WriteAllText(temp, JsonSerializer.Serialize(preferences));
+            File.Move(temp, _path, overwrite: true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 }
 

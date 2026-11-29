@@ -7,7 +7,6 @@ namespace Pickwise.Services;
 
 public sealed class GameModeIconCache(LocalDiagnosticLog log)
 {
-    private const string DataDragonVersion = "16.14.1";
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(4) };
     private bool _remoteDisabled;
 
@@ -15,7 +14,7 @@ public sealed class GameModeIconCache(LocalDiagnosticLog log)
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Pickwise",
         "game-mode-icons",
-        DataDragonVersion);
+        DataDragon.Version);
 
     public async Task<Bitmap?> LoadAsync(string fileName, string label, CancellationToken cancellationToken)
     {
@@ -33,14 +32,14 @@ public sealed class GameModeIconCache(LocalDiagnosticLog log)
         try
         {
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-            var url = $"https://ddragon.leagueoflegends.com/cdn/{DataDragonVersion}/img/map/{fileName}";
+            var url = $"https://ddragon.leagueoflegends.com/cdn/{DataDragon.Version}/img/map/{fileName}";
             var bytes = await Http.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(false);
             await File.WriteAllBytesAsync(path, bytes, cancellationToken).ConfigureAwait(false);
             return TryLoad(path, label);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException or OperationCanceledException)
         {
-            _remoteDisabled = exception is HttpRequestException or OperationCanceledException;
+            _remoteDisabled = exception is HttpRequestException;
             log.Info($"Game mode icon unavailable: {label}");
             return null;
         }

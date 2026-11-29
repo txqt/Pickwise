@@ -5,7 +5,6 @@ namespace Pickwise.Services;
 
 public sealed class ChampionIconCache(LocalDiagnosticLog log)
 {
-    private const string DataDragonVersion = "16.14.1";
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(4) };
     private bool _remoteDisabled;
 
@@ -13,7 +12,7 @@ public sealed class ChampionIconCache(LocalDiagnosticLog log)
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Pickwise",
         "champion-icons",
-        DataDragonVersion);
+        DataDragon.Version);
 
     public async Task<Bitmap?> LoadAsync(Champion champion, CancellationToken cancellationToken)
     {
@@ -37,14 +36,14 @@ public sealed class ChampionIconCache(LocalDiagnosticLog log)
         try
         {
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(path)!);
-            var url = $"https://ddragon.leagueoflegends.com/cdn/{DataDragonVersion}/img/champion/{champion.ImageFileName}";
+            var url = $"https://ddragon.leagueoflegends.com/cdn/{DataDragon.Version}/img/champion/{champion.ImageFileName}";
             var bytes = await Http.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(false);
             await File.WriteAllBytesAsync(path, bytes, cancellationToken).ConfigureAwait(false);
             return TryLoad(path, champion);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException or OperationCanceledException)
         {
-            _remoteDisabled = exception is HttpRequestException or OperationCanceledException;
+            _remoteDisabled = exception is HttpRequestException;
             log.Info($"Champion icon unavailable: {champion.Name}");
             return null;
         }

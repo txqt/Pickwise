@@ -70,6 +70,7 @@ AssertBlankLobbyMemberNameCanUseProfileData();
 AssertPollingPolicyUsesScreenAndPhase();
 AssertReadyCheckAlertTransitionsDoNotSpam();
 AssertDiagnosticInfoLoggingIsOptIn();
+AssertPreferencesSaveRoundTrips();
 AssertLobbyRowsAreReused();
 AssertLobbyRowsUpdateInPlace();
 AssertSummonerIconLoadsAreDeduped();
@@ -678,6 +679,22 @@ static void AssertDiagnosticInfoLoggingIsOptIn()
     Assert(LocalDiagnosticLog.IsInfoEnabled("1"), "diagnostic info logging accepts env opt-in");
 }
 
+static void AssertPreferencesSaveRoundTrips()
+{
+    var path = Path.Combine(Path.GetTempPath(), $"pickwise-prefs-{Guid.NewGuid():N}.json");
+    try
+    {
+        var store = new ChampionPreferenceStore(path);
+        store.Save(new ChampionPreferences { Favorites = [103], QuickplaySpell1 = 6 });
+        Assert(store.Load().Favorites.SequenceEqual([103]), "preferences round-trip through disk");
+        Assert(!File.Exists(path + ".tmp"), "preference save leaves no temp file behind");
+    }
+    finally
+    {
+        File.Delete(path);
+    }
+}
+
 static void AssertLobbyRowsAreReused()
 {
     var viewModel = new MainViewModel(new SlowLcuClient(), new LocalDiagnosticLog(), TempPreferences());
@@ -743,9 +760,9 @@ static void AssertLanePreferencesCanBeSaved()
 {
     var lcu = new ModeAwareLcuClient(ModeAwareLcuClient.LaneLobby());
     var viewModel = new MainViewModel(lcu, new LocalDiagnosticLog(), TempPreferences());
-    WaitUntil(() => viewModel.IsPositionSelectorVisible, "lane lobby shows position selector");
+    WaitUntil(() => viewModel.HasGameModeSetup, "lane lobby shows position selector");
 
-    Assert(viewModel.HasGameModeSetup, "lane lobby shows generated setup");
+    Assert(viewModel.IsPositionSelectorVisible, "lane lobby shows position selector");
     var setup = viewModel.GameModeSetupSections.Single();
     Assert(setup.Fields.Count(field => field.IsSelect) == 2, "lane setup generates lane select fields");
     Assert(setup.Actions.Single().CommandId == GameModeSetupCommandId.SaveLanePreferences, "lane setup uses lane command id");
@@ -763,7 +780,7 @@ static void AssertLanePreferencesCanBeSaved()
 static void AssertQuickplaySetupIsDetectOnly()
 {
     var viewModel = new MainViewModel(new ModeAwareLcuClient(ModeAwareLcuClient.QuickplayLobby()), new LocalDiagnosticLog(), TempPreferences());
-    WaitUntil(() => viewModel.IsQuickplaySetupVisible, "quickplay lobby shows setup status");
+    WaitUntil(() => viewModel.HasGameModeSetup, "quickplay lobby shows setup status");
 
     Assert(viewModel.IsQuickplaySetupVisible, "quickplay lobby shows setup status");
     Assert(viewModel.HasGameModeSetup, "quickplay lobby shows generated setup");

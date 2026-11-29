@@ -4,7 +4,6 @@ namespace Pickwise.Services;
 
 public sealed class ItemIconCache(LocalDiagnosticLog log)
 {
-    private const string DataDragonVersion = "16.14.1";
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(4) };
     private readonly Dictionary<int, Bitmap?> _loaded = [];
     private readonly Dictionary<int, Task<Bitmap?>> _loading = [];
@@ -14,7 +13,7 @@ public sealed class ItemIconCache(LocalDiagnosticLog log)
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "Pickwise",
         "item-icons",
-        DataDragonVersion);
+        DataDragon.Version);
 
     public async Task<Bitmap?> LoadAsync(int itemId, CancellationToken cancellationToken)
     {
@@ -77,14 +76,14 @@ public sealed class ItemIconCache(LocalDiagnosticLog log)
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            var url = $"https://ddragon.leagueoflegends.com/cdn/{DataDragonVersion}/img/item/{fileName}";
+            var url = $"https://ddragon.leagueoflegends.com/cdn/{DataDragon.Version}/img/item/{fileName}";
             var bytes = await Http.GetByteArrayAsync(url, cancellationToken).ConfigureAwait(false);
             await File.WriteAllBytesAsync(path, bytes, cancellationToken).ConfigureAwait(false);
             return TryLoad(path, fileName);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException or OperationCanceledException)
         {
-            _remoteDisabled = exception is HttpRequestException or OperationCanceledException;
+            _remoteDisabled = exception is HttpRequestException;
             log.Info($"Item icon unavailable: {fileName}");
             return null;
         }

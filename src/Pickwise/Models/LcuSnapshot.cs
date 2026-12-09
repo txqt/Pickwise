@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using System.Text.Json;
+using System.Globalization;
 
 namespace Pickwise.Models;
 
@@ -16,7 +17,8 @@ public sealed record LcuSnapshot(
     IReadOnlyList<ChampionTradeRequest> TradeRequests,
     string Message,
     ActiveGameState? ActiveGame = null,
-    ChampionSelectAvailability? ChampionAvailability = null);
+    ChampionSelectAvailability? ChampionAvailability = null,
+    MatchmakingState? Matchmaking = null);
 
 public enum ChampionAvailabilityStatus
 {
@@ -162,6 +164,33 @@ public sealed record SummonerProfile(
 }
 
 public sealed record RankedSummary(string Text);
+
+public sealed record MatchmakingState(
+    [property: JsonPropertyName("searchState")] string? SearchState,
+    [property: JsonPropertyName("timeInQueue")] double TimeInQueue,
+    [property: JsonPropertyName("estimatedQueueTime")] double EstimatedQueueTime,
+    [property: JsonPropertyName("isCurrentlyInQueue")] bool IsCurrentlyInQueue)
+{
+    public bool IsSearching => IsCurrentlyInQueue
+        || string.Equals(SearchState, "Searching", StringComparison.OrdinalIgnoreCase);
+
+    public TimeSpan Elapsed => TimeSpan.FromSeconds(Math.Max(0, TimeInQueue));
+
+    public TimeSpan? Estimate => EstimatedQueueTime > 0
+        ? TimeSpan.FromSeconds(EstimatedQueueTime)
+        : null;
+}
+
+public sealed record ChampionMastery(
+    [property: JsonPropertyName("championId")] int ChampionId,
+    [property: JsonPropertyName("championLevel")] int ChampionLevel,
+    [property: JsonPropertyName("championPoints")] int ChampionPoints,
+    [property: JsonPropertyName("lastPlayTime")] long LastPlayTime = 0)
+{
+    public string Text => ChampionLevel <= 0
+        ? "Mastery unavailable"
+        : $"Mastery {ChampionLevel} · {ChampionPoints:N0} pts";
+}
 
 public sealed record MatchHistoryEntry(
     int ChampionId,
@@ -483,3 +512,181 @@ public sealed record LiveScores(
 public sealed record LiveItem(
     [property: JsonPropertyName("itemID")] int ItemId,
     [property: JsonPropertyName("displayName")] string? DisplayName);
+
+public sealed record RunePage(
+    [property: JsonPropertyName("id")] long Id,
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("current")] bool Current)
+{
+    [JsonPropertyName("isActive")]
+    public bool IsActive { get; init; }
+
+    public string DisplayName => string.IsNullOrWhiteSpace(Name) ? $"Rune Page {Id}" : Name!;
+    public bool IsCurrentPage => Current || IsActive;
+}
+
+public sealed record MatchAverages(double Kda, double CreepScore, double GoldEarned, double DamageDealt, int SampleSize)
+{
+    public bool HasSample => SampleSize > 0;
+}
+
+public sealed class SessionTracker(DateTime startedAtUtc)
+{
+    private readonly HashSet<string> _known = [];
+    private readonly List<bool> _resultsNewestFirst = [];
+
+    public int Matches => _resultsNewestFirst.Count;
+    public int Wins => _resultsNewestFirst.Count(win => win);
+    public int Losses => Matches - Wins;
+    public int Streak => _resultsNewestFirst.Count == 0
+        ? 0
+        : _resultsNewestFirst.TakeWhile(win => win == _resultsNewestFirst[0]).Count() * (_resultsNewestFirst[0] ? 1 : -1);
+
+    public void Observe(IReadOnlyList<MatchHistoryEntry> matches)
+    {
+        var counted = new List<bool>();
+        foreach (var match in matches)
+        {
+            if (!_known.Add(MatchKey(match)))
+            {
+                continue;
+            }
+
+            // Only matches with a readable timestamp at or after the session start count;
+            // old history re-sent by LCU and undated entries stay out of the tally.
+            if (PlayedAt(match) is not { } playedAt || playedAt < startedAtUtc)
+            {
+                continue;
+            }
+
+            counted.Add(match.Win);
+        }
+
+        if (counted.Count > 0)
+        {
+            _resultsNewestFirst.InsertRange(0, counted);
+        }
+    }
+
+    public string Summary(DateTime nowUtc)
+    {
+        if (Matches == 0)
+        {
+            return $"No matches this session · {Duration(startedAtUtc, nowUtc)}";
+        }
+
+        var winrate = Wins / (double)Matches;
+        var streak = Streak == 0
+            ? "0"
+            : Streak > 0
+                ? $"{Streak} win{(Streak == 1 ? "" : "s")}"
+                : $"{-Streak} loss{(-Streak == 1 ? "" : "s")}";
+        return $"{Matches} matches · {Wins}W {Losses}L · {winrate:P0} winrate · streak {streak} · {Duration(startedAtUtc, nowUtc)}";
+    }
+
+    public static string Duration(DateTime startedAtUtc, DateTime nowUtc)
+    {
+        var elapsed = nowUtc - startedAtUtc;
+        return elapsed.TotalHours >= 1
+            ? $"{(int)elapsed.TotalHours}h {elapsed.Minutes:00}m"
+            : $"{Math.Max(0, elapsed.Minutes)}m";
+    }
+
+    private static string MatchKey(MatchHistoryEntry match) =>
+        $"{match.ChampionId}|{match.PlayedAt}|{match.Kills}|{match.Deaths}|{match.Assists}|{match.Win}";
+
+    private static DateTime? PlayedAt(MatchHistoryEntry match) =>
+        DateTime.TryParse(
+            match.PlayedAt,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal,
+            out var value)
+            ? value
+            : null;
+}
+
+public sealed record MatchMetricDelta(string Label, string ValueText, string AverageText, string DeltaText, double Delta)
+{
+    public bool IsHigher => Delta > 0;
+    public bool IsLower => Delta < 0;
+    public string DisplayText => $"{Label} {ValueText} ({DeltaText} vs your avg {AverageText})";
+}
+
+public static class MatchAverageCalculator
+{
+    public static MatchAverages Average(IReadOnlyList<MatchHistoryEntry> matches)
+    {
+        if (matches.Count == 0)
+        {
+            return new(0, 0, 0, 0, 0);
+        }
+
+        return new(
+            matches.Average(KdaRatio),
+            matches.Average(match => (double)match.CreepScore),
+            matches.Average(match => (double)match.GoldEarned),
+            matches.Average(match => (double)match.DamageDealt),
+            matches.Count);
+    }
+
+    public static double KdaRatio(MatchHistoryEntry match) =>
+        (match.Kills + match.Assists) / (double)Math.Max(1, match.Deaths);
+
+    public static IReadOnlyList<MatchMetricDelta> Deltas(MatchHistoryEntry match, MatchAverages averages)
+    {
+        if (!averages.HasSample)
+        {
+            return [];
+        }
+
+        return
+        [
+            Metric("KDA", KdaRatio(match), averages.Kda, "0.00"),
+            Metric("CS", match.CreepScore, averages.CreepScore, "0"),
+            Metric("Gold", match.GoldEarned, averages.GoldEarned, "0"),
+            Metric("Damage", match.DamageDealt, averages.DamageDealt, "0")
+        ];
+    }
+
+    private static MatchMetricDelta Metric(string label, double value, double average, string format)
+    {
+        var delta = value - average;
+        var magnitude = Math.Abs(delta).ToString(format, CultureInfo.InvariantCulture);
+        var deltaText = delta == 0 ? "0" : (delta > 0 ? "+" : "-") + magnitude;
+        return new(
+            label,
+            value.ToString(format, CultureInfo.InvariantCulture),
+            average.ToString(format, CultureInfo.InvariantCulture),
+            deltaText,
+            delta);
+    }
+}
+
+public static class MatchHistoryCsv
+{
+    public const string Header = "Champion,Queue,Result,Kills,Deaths,Assists,CreepScore,Gold,Damage,MultiKill,Items,Duration,PlayedAt";
+
+    public static string Build(IEnumerable<MatchHistoryEntry> matches) =>
+        string.Join(Environment.NewLine, new[] { Header }.Concat(matches.Select(Row)));
+
+    private static string Row(MatchHistoryEntry match) => string.Join(
+        ",",
+        Escape(match.Champion),
+        Escape(match.Queue),
+        match.Win ? "Win" : "Loss",
+        match.Kills,
+        match.Deaths,
+        match.Assists,
+        match.CreepScore,
+        match.GoldEarned,
+        match.DamageDealt,
+        match.LargestMultiKill,
+        Escape(string.Join(" ", match.ItemIds)),
+        Escape(match.Duration),
+        Escape(match.PlayedAt));
+
+    private static string Escape(string value) =>
+        value.IndexOfAny([',', '"', '\n', '\r']) < 0
+            ? value
+            : $"\"{value.Replace("\"", "\"\"")}\"";
+}

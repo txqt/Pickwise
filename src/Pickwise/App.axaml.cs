@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using CommunityToolkit.WinUI.Notifications;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Platform;
@@ -17,6 +18,8 @@ public partial class App : Application
     private const string MatchFoundTitle = "Pickwise - Match Found";
     private TrayIcon? _trayIcon;
     private MainWindow? _mainWindow;
+    private GlobalHotkey? _hotkey;
+    private LcuEventStream? _eventStream;
     private AppPhase _lastPhase = AppPhase.WaitingForLeagueClient;
 
     public override void Initialize()
@@ -30,20 +33,29 @@ public partial class App : Application
         {
             var log = new LocalDiagnosticLog();
             var viewModel = new MainViewModel(new KuncLcuClient(log), log);
+            Localization.Apply(this, viewModel.SelectedLanguageCode);
             _mainWindow = new MainWindow
             {
                 DataContext = viewModel,
             };
             desktop.MainWindow = _mainWindow;
-            SetupTray(desktop, log);
+            SetupTray(desktop, viewModel, log);
             SetupReadyCheckAlert(viewModel, log);
-            desktop.Exit += (_, _) => _trayIcon?.Dispose();
+            _mainWindow.Opened += (_, _) => SetupHotkey(viewModel, log);
+            _eventStream = new LcuEventStream(log, viewModel.RequestRefresh);
+            _eventStream.Start();
+            desktop.Exit += (_, _) =>
+            {
+                _eventStream?.Dispose();
+                _hotkey?.Dispose();
+                _trayIcon?.Dispose();
+            };
         }
 
         base.OnFrameworkInitializationCompleted();
     }
 
-    private void SetupTray(IClassicDesktopStyleApplicationLifetime desktop, LocalDiagnosticLog log)
+    private void SetupTray(IClassicDesktopStyleApplicationLifetime desktop, MainViewModel viewModel, LocalDiagnosticLog log)
     {
         if (_mainWindow is null)
         {
@@ -52,12 +64,22 @@ public partial class App : Application
 
         try
         {
-            var show = new NativeMenuItem("Show Pickwise");
+            var show = new NativeMenuItem(Localization.Translate("ShowPickwise", viewModel.SelectedLanguageCode));
             show.Click += (_, _) => ShowMainWindow();
 
-            var exit = new NativeMenuItem("Exit");
+            var accept = new NativeMenuItem(Localization.Translate("AcceptReadyCheck", viewModel.SelectedLanguageCode))
+            {
+                Command = viewModel.AcceptCommand
+            };
+            var decline = new NativeMenuItem(Localization.Translate("DeclineReadyCheck", viewModel.SelectedLanguageCode))
+            {
+                Command = viewModel.DeclineCommand
+            };
+
+            var exit = new NativeMenuItem(Localization.Translate("Exit", viewModel.SelectedLanguageCode));
             exit.Click += (_, _) =>
             {
+                _hotkey?.Dispose();
                 _trayIcon?.Dispose();
                 desktop.Shutdown();
             };
@@ -72,6 +94,8 @@ public partial class App : Application
                     Items =
                     {
                         show,
+                        accept,
+                        decline,
                         exit,
                     }
                 }
@@ -84,8 +108,52 @@ public partial class App : Application
         }
     }
 
+    private void SetupHotkey(MainViewModel viewModel, LocalDiagnosticLog log)
+    {
+        try
+        {
+            _hotkey = new GlobalHotkey(
+                _mainWindow!,
+                GlobalHotkey.ModControl | GlobalHotkey.ModShift,
+                GlobalHotkey.KeyA,
+                () =>
+                {
+                    if (viewModel.CanRespondReadyCheck)
+                    {
+                        viewModel.AcceptCommand.Execute(null);
+                    }
+                    else
+                    {
+                        ShowMainWindow();
+                    }
+                });
+
+            if (!_hotkey.TryRegister())
+            {
+                log.Info("Global hotkey could not be registered");
+            }
+        }
+        catch (Exception exception)
+        {
+            log.Error("Global hotkey setup failed", exception);
+        }
+    }
+
     private void SetupReadyCheckAlert(MainViewModel viewModel, LocalDiagnosticLog log)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            try
+            {
+                // The compatibility manager registers the unpackaged app AUMID and COM activator.
+                ToastNotificationManagerCompat.CreateToastNotifier();
+            }
+            catch (Exception exception)
+            {
+                log.Error("Ready Check toast registration failed", exception);
+            }
+        }
+
         viewModel.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName != nameof(MainViewModel.Phase))
@@ -97,6 +165,7 @@ public partial class App : Application
             {
                 SetAlertState(true);
                 PlayReadyCheckSound(log);
+                ShowReadyCheckToast(log);
                 ShowMainWindow();
                 FlashMainWindow();
             }
@@ -130,6 +199,26 @@ public partial class App : Application
         {
             log.Error("Ready Check beep failed", exception);
             _ = MessageBeep(0xFFFFFFFF);
+        }
+    }
+
+    private static void ShowReadyCheckToast(LocalDiagnosticLog log)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        try
+        {
+            new ToastContentBuilder()
+                .AddText("Pickwise - Match Found")
+                .AddText("Ready Check needs your response.")
+                .Show();
+        }
+        catch (Exception exception)
+        {
+            log.Error("Ready Check toast failed", exception);
         }
     }
 

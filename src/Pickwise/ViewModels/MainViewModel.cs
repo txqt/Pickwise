@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using Avalonia;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Avalonia.Media.Imaging;
@@ -20,16 +22,21 @@ public partial class MainViewModel : ViewModelBase
     private readonly ItemIconCache _itemIconCache;
     private readonly AramMayhemAugmentIconCache _aramMayhemAugmentIconCache;
     private readonly ChampionPreferenceStore _preferenceStore;
+    private readonly IStartupRegistration _startupRegistration;
     private readonly ChampionPreferences _preferences;
     private readonly IReadOnlyList<ChampionTileViewModel> _allChampionTiles;
     private readonly IReadOnlyDictionary<int, ChampionTileViewModel> _championTilesById;
     private readonly CancellationTokenSource _polling = new();
+    private TaskCompletionSource _refreshSignal = NewRefreshSignal();
     private IReadOnlyList<GameMode> _allGameModes = [];
     private Dictionary<string, LobbyMemberViewModel> _lobbyMembersByKey = [];
     private ChampionSelectSession? _currentChampionSelectSession;
     private CurrentSummoner? _currentSummoner;
     private LobbyState? _currentLobbyState;
     private string _profileBackScreen = "Home";
+    private IReadOnlyList<MatchHistoryEntry> _profileMatchEntries = [];
+    private IReadOnlyList<MatchHistoryEntry> _visibleProfileEntries = [];
+    private MatchAverages? _profileMatchAverages;
     private AppPhase _lastAutoOpenedPhase = AppPhase.WaitingForLeagueClient;
     private IReadOnlySet<int> _pickableChampionIds = new HashSet<int>();
     private IReadOnlySet<int> _bannableChampionIds = new HashSet<int>();
@@ -45,7 +52,19 @@ public partial class MainViewModel : ViewModelBase
     private bool _currentSummonerMatchSampleLoading;
     private bool _aramMayhemAugmentCatalogLoading;
     private bool _aramMayhemAugmentCatalogLoadAttempted;
+    private bool _runePagesLoadAttempted;
     private int _currentChampionSelectChampionId;
+    private readonly DateTime _sessionStartedAtUtc = DateTime.UtcNow;
+    private readonly SessionTracker _sessionTracker;
+    private AppPhase _previousPhase = AppPhase.WaitingForLeagueClient;
+    private int _championMasteryChampionId;
+    private long? _championSelectRankSummonerId;
+    private bool _postGameRecapPending;
+    private (int ChampionId, string Text)? _pendingChampionMastery;
+    private (long SummonerId, string Text)? _pendingChampionSelectRank;
+    private DateTimeOffset? _queueStartedAt;
+    private string _queueModeLabel = "Queue";
+    private readonly List<string> _queueHistory = [];
 
     [ObservableProperty]
     private AppPhase _phase = AppPhase.WaitingForLeagueClient;
@@ -97,6 +116,18 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     private ProfilePanelViewModel? _selectedProfile;
+
+    [ObservableProperty]
+    private string _profileChampionFilter = "";
+
+    [ObservableProperty]
+    private string _profileQueueFilter = "All";
+
+    [ObservableProperty]
+    private IReadOnlyList<string> _profileQueues = ["All"];
+
+    [ObservableProperty]
+    private string _lastExportPath = "";
 
     [ObservableProperty]
     private IReadOnlyList<ProfileMatchViewModel> _profileMatches = [];
@@ -154,6 +185,46 @@ public partial class MainViewModel : ViewModelBase
 
     [ObservableProperty]
     private ProfileMatchViewModel? _profileMatchDetail;
+
+    [ObservableProperty]
+    private IReadOnlyList<RunePage> _runePages = [];
+    private IReadOnlyList<RunePage>? _pendingRunePages;
+
+    [ObservableProperty]
+    private SummonerSpellOptionViewModel _selectedChampionSpell1 = null!;
+
+    [ObservableProperty]
+    private SummonerSpellOptionViewModel _selectedChampionSpell2 = null!;
+
+    [ObservableProperty]
+    private bool _startWithWindows;
+
+    [ObservableProperty]
+    private string _selectedLanguage = "English";
+
+    [ObservableProperty]
+    private string _championMasteryText = "";
+
+    [ObservableProperty]
+    private string _championSelectRank = "";
+
+    [ObservableProperty]
+    private string _sessionSummary = "";
+
+    [ObservableProperty]
+    private bool _isPostGameRecapVisible;
+
+    [ObservableProperty]
+    private string _postGameRecapTitle = "Last game recap";
+
+    [ObservableProperty]
+    private string _queueTimeText = "";
+
+    [ObservableProperty]
+    private string _queueEstimateText = "";
+
+    [ObservableProperty]
+    private IReadOnlyList<string> _queueHistoryItems = [];
 
     public IReadOnlyList<ChampionRoleOptionViewModel> ChampionRoles { get; } =
     [
@@ -229,6 +300,15 @@ public partial class MainViewModel : ViewModelBase
     private string _championSelectTimeline = "Waiting";
 
     [ObservableProperty]
+    private string _championSelectTimeLeft = "";
+
+    [ObservableProperty]
+    private IReadOnlyList<MatchPickrateStat> _championPickrateStats = [];
+
+    [ObservableProperty]
+    private string _championPickrateTitle = "Your Pickrate Sample";
+
+    [ObservableProperty]
     private string _championPoolStatus = "";
 
     [ObservableProperty]
@@ -271,6 +351,8 @@ public partial class MainViewModel : ViewModelBase
     private SummonerSpellOptionViewModel _selectedQuickplaySpell2 = null!;
 
     public IReadOnlyList<string> PositionOptions { get; } = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
+    public IReadOnlyList<string> LanguageOptions { get; } = ["English", "Tiếng Việt"];
+    public string SelectedLanguageCode => SelectedLanguage == "Tiếng Việt" ? Localization.Vietnamese : Localization.English;
     public IReadOnlyList<ChampionTileViewModel> QuickplayChampionOptions => _allChampionTiles;
     public IReadOnlyList<SummonerSpellOptionViewModel> SummonerSpellOptions { get; } =
     [
@@ -324,11 +406,22 @@ public partial class MainViewModel : ViewModelBase
     public bool HasSelectedChampion => SelectedChampion is not null;
     public bool HasBanWarning => !string.IsNullOrWhiteSpace(BanWarning);
     public bool HasChampionPoolStatus => !string.IsNullOrWhiteSpace(ChampionPoolStatus);
+    public bool HasChampionSelectTimeLeft => !string.IsNullOrWhiteSpace(ChampionSelectTimeLeft);
+    public bool IsChampionPickratePanelVisible => Phase == AppPhase.ChampionSelect
+        && IsFiveVFiveChampionSelect
+        && SelectedChampion is not null;
+    public bool HasChampionPickrateStats => ChampionPickrateStats.Count > 0;
+    public bool HasNoChampionPickrateStats => IsChampionPickratePanelVisible && ChampionPickrateStats.Count == 0;
+    public string ChampionPickrateEmptyText => _currentSummonerMatchSampleLoading
+        ? "Loading your Pickrate Sample"
+        : "No sampled matches for this champion yet";
     public bool HasQuickBanChampions => QuickBanChampions.Count > 0;
     public bool HasTradeRequests => TradeRequests.Count > 0;
     public bool HasLobbyMembers => LobbyMembers.Count > 0;
     public bool HasProfileMatches => ProfileMatches.Count > 0;
     public bool HasNoProfileMatches => ProfileMatches.Count == 0;
+    public string ProfileMatchEmptyText => _profileMatchEntries.Count == 0 ? "No recent matches" : "No matches for this filter";
+    public bool HasLastExportPath => !string.IsNullOrWhiteSpace(LastExportPath);
     public bool HasAramMayhemAugmentStats => AramMayhemAugmentStats.Count > 0;
     public bool HasNoAramMayhemAugmentStats => IsAramMayhemAugmentPanelVisible && AramMayhemAugmentStats.Count == 0;
     public bool IsAramMayhemAugmentPanelVisible => Phase == AppPhase.ChampionSelect && IsAramMayhemChampionSelect && _currentChampionSelectChampionId > 0;
@@ -385,6 +478,22 @@ public partial class MainViewModel : ViewModelBase
         && PositionOptions.Contains(SelectedPrimaryPosition)
         && PositionOptions.Contains(SelectedSecondaryPosition)
         && SelectedPrimaryPosition != SelectedSecondaryPosition;
+    public bool CanApplySummonerSpells => Phase == AppPhase.ChampionSelect
+        && SelectedChampionSpell1 is not null
+        && SelectedChampionSpell2 is not null
+        && SelectedChampionSpell1.Id != SelectedChampionSpell2.Id;
+    public bool HasChampionMastery => !string.IsNullOrWhiteSpace(ChampionMasteryText);
+    public bool HasChampionSelectRank => !string.IsNullOrWhiteSpace(ChampionSelectRank);
+    public bool IsQueueActive => _queueStartedAt is not null;
+    public bool HasQueueEstimate => !string.IsNullOrWhiteSpace(QueueEstimateText);
+    public bool HasQueueHistory => QueueHistoryItems.Count > 0;
+    public bool HasRunePages => RunePages.Count > 0;
+    public bool HasNoRunePages => RunePages.Count == 0;
+    public bool CanApplyRunePage(RunePage? page) => Phase == AppPhase.ChampionSelect
+        && page is not null
+        && !page.IsCurrentPage;
+    public string AppVersion => typeof(MainViewModel).Assembly.GetName().Version?.ToString(3) ?? "0.0.0";
+    public string VersionText => $"Version {AppVersion}";
 
     public MainViewModel() : this(CreateDefaultLog())
     {
@@ -394,13 +503,19 @@ public partial class MainViewModel : ViewModelBase
     {
     }
 
-    public MainViewModel(ILcuClient lcu, LocalDiagnosticLog log, ChampionPreferenceStore preferenceStore) : this(lcu, log, new ChampionCatalog(), new GameModeCatalog(), new ChampionIconCache(log), new GameModeIconCache(log), new SummonerIconCache(log), new SummonerSpellIconCache(log), new ItemIconCache(log), preferenceStore)
+    public MainViewModel(ILcuClient lcu, LocalDiagnosticLog log, ChampionPreferenceStore preferenceStore) : this(lcu, log, new ChampionCatalog(), new GameModeCatalog(), new ChampionIconCache(log), new GameModeIconCache(log), new SummonerIconCache(log), new SummonerSpellIconCache(log), new ItemIconCache(log), preferenceStore, null)
     {
     }
 
-    public MainViewModel(ILcuClient lcu, LocalDiagnosticLog log, ChampionCatalog championCatalog, GameModeCatalog gameModeCatalog, ChampionIconCache championIconCache, GameModeIconCache gameModeIconCache, SummonerIconCache summonerIconCache, SummonerSpellIconCache summonerSpellIconCache, ItemIconCache itemIconCache, ChampionPreferenceStore preferenceStore)
+    public MainViewModel(ILcuClient lcu, LocalDiagnosticLog log, ChampionPreferenceStore preferenceStore, IStartupRegistration startupRegistration) : this(lcu, log, new ChampionCatalog(), new GameModeCatalog(), new ChampionIconCache(log), new GameModeIconCache(log), new SummonerIconCache(log), new SummonerSpellIconCache(log), new ItemIconCache(log), preferenceStore, startupRegistration)
+    {
+    }
+
+    public MainViewModel(ILcuClient lcu, LocalDiagnosticLog log, ChampionCatalog championCatalog, GameModeCatalog gameModeCatalog, ChampionIconCache championIconCache, GameModeIconCache gameModeIconCache, SummonerIconCache summonerIconCache, SummonerSpellIconCache summonerSpellIconCache, ItemIconCache itemIconCache, ChampionPreferenceStore preferenceStore, IStartupRegistration? startupRegistration = null)
     {
         _lcu = lcu;
+        _sessionTracker = new SessionTracker(_sessionStartedAtUtc);
+        _startupRegistration = startupRegistration ?? new WindowsStartupRegistration();
         _log = log;
         _championCatalog = championCatalog;
         _gameModeCatalog = gameModeCatalog;
@@ -412,6 +527,10 @@ public partial class MainViewModel : ViewModelBase
         _aramMayhemAugmentIconCache = new AramMayhemAugmentIconCache(log);
         _preferenceStore = preferenceStore;
         _preferences = _preferenceStore.Load();
+        _startWithWindows = _preferences.StartWithWindows;
+        _selectedLanguage = _preferences.Language == Localization.Vietnamese ? "Tiếng Việt" : "English";
+        SelectedChampionSpell1 = SpellOptionOrDefault(_preferences.QuickplaySpell1, 14);
+        SelectedChampionSpell2 = SpellOptionOrDefault(_preferences.QuickplaySpell2, 4);
         _allChampionTiles = _championCatalog.All.Select(champion => new ChampionTileViewModel(champion)).ToList();
         _championTilesById = _allChampionTiles.ToDictionary(tile => tile.Champion.ChampionId);
         ApplyPreferencesToTiles();
@@ -468,6 +587,9 @@ public partial class MainViewModel : ViewModelBase
             _lastAutoOpenedPhase = value;
         }
 
+        OnPropertyChanged(nameof(CanApplySummonerSpells));
+        ApplySummonerSpellsCommand.NotifyCanExecuteChanged();
+        ApplyRunePageCommand.NotifyCanExecuteChanged();
         OnPropertyChanged(nameof(CanRespondReadyCheck));
         OnPropertyChanged(nameof(CanChampionCommand));
         OnPropertyChanged(nameof(CanPickChampionCommand));
@@ -478,6 +600,8 @@ public partial class MainViewModel : ViewModelBase
         RefreshAramMayhemAugmentBindings();
         RefreshAramMayhemLobbyHistoryBindings();
         RefreshStatusCtaBindings();
+        OnPropertyChanged(nameof(IsChampionPickratePanelVisible));
+        OnPropertyChanged(nameof(ChampionPickrateEmptyText));
     }
 
     partial void OnScreenChanged(string value)
@@ -634,6 +758,68 @@ public partial class MainViewModel : ViewModelBase
         SaveSettingsCommand.NotifyCanExecuteChanged();
     }
 
+    partial void OnSelectedChampionSpell1Changed(SummonerSpellOptionViewModel value)
+    {
+        OnPropertyChanged(nameof(CanApplySummonerSpells));
+        ApplySummonerSpellsCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnSelectedChampionSpell2Changed(SummonerSpellOptionViewModel value)
+    {
+        OnPropertyChanged(nameof(CanApplySummonerSpells));
+        ApplySummonerSpellsCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnRunePagesChanged(IReadOnlyList<RunePage> value)
+    {
+        OnPropertyChanged(nameof(HasRunePages));
+        OnPropertyChanged(nameof(HasNoRunePages));
+        ApplyRunePageCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnSelectedLanguageChanged(string value)
+    {
+        _preferences.Language = SelectedLanguageCode;
+        _preferenceStore.Save(_preferences);
+        if (Application.Current is { } application)
+        {
+            Localization.Apply(application, SelectedLanguageCode);
+        }
+    }
+
+    partial void OnStartWithWindowsChanged(bool value)
+    {
+        _preferences.StartWithWindows = value;
+        _preferenceStore.Save(_preferences);
+        var applied = _startupRegistration.TryApply(
+            value,
+            _startupRegistration.ResolveExecutablePath(),
+            (message, exception) => _log.Error(message, exception));
+        LastCommandResult = applied
+            ? (value ? "Start with Windows enabled" : "Start with Windows disabled")
+            : "Start with Windows could not be updated";
+    }
+
+    partial void OnChampionMasteryTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasChampionMastery));
+    }
+
+    partial void OnChampionSelectRankChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasChampionSelectRank));
+    }
+
+    partial void OnQueueEstimateTextChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasQueueEstimate));
+    }
+
+    partial void OnQueueHistoryItemsChanged(IReadOnlyList<string> value)
+    {
+        OnPropertyChanged(nameof(HasQueueHistory));
+    }
+
     private void RefreshChampions()
     {
         Champions = FilterForCurrentChampionSelect(_championCatalog.Filter(ChampionSearch, SelectedChampionRole.Name))
@@ -670,12 +856,24 @@ public partial class MainViewModel : ViewModelBase
         OnPropertyChanged(nameof(CanSwapBenchChampion));
         OnPropertyChanged(nameof(HasSelectedChampion));
         RefreshBanWarning();
+        RefreshChampionPickrate();
         PickCommand.NotifyCanExecuteChanged();
         BanCommand.NotifyCanExecuteChanged();
         ToggleFavoriteCommand.NotifyCanExecuteChanged();
         ToggleQuickBanCommand.NotifyCanExecuteChanged();
         PickAramChampionCommand.NotifyCanExecuteChanged();
         SwapBenchChampionCommand.NotifyCanExecuteChanged();
+    }
+
+    partial void OnChampionSelectTimeLeftChanged(string value)
+    {
+        OnPropertyChanged(nameof(HasChampionSelectTimeLeft));
+    }
+
+    partial void OnChampionPickrateStatsChanged(IReadOnlyList<MatchPickrateStat> value)
+    {
+        OnPropertyChanged(nameof(HasChampionPickrateStats));
+        OnPropertyChanged(nameof(HasNoChampionPickrateStats));
     }
 
     partial void OnBanWarningChanged(string value)
@@ -719,7 +917,14 @@ public partial class MainViewModel : ViewModelBase
     {
         OnPropertyChanged(nameof(HasProfileMatches));
         OnPropertyChanged(nameof(HasNoProfileMatches));
+        OnPropertyChanged(nameof(ProfileMatchEmptyText));
     }
+
+    partial void OnProfileChampionFilterChanged(string value) => RefreshProfileMatches();
+
+    partial void OnProfileQueueFilterChanged(string value) => RefreshProfileMatches();
+
+    partial void OnLastExportPathChanged(string value) => OnPropertyChanged(nameof(HasLastExportPath));
 
     partial void OnAramMayhemAugmentStatsChanged(IReadOnlyList<AramMayhemAugmentSampleViewModel> value)
     {
@@ -964,6 +1169,7 @@ public partial class MainViewModel : ViewModelBase
     {
         if (Screen == "Profile")
         {
+            IsPostGameRecapVisible = false;
             Screen = ForcedScreenOr(_profileBackScreen);
             return;
         }
@@ -1023,6 +1229,33 @@ public partial class MainViewModel : ViewModelBase
     private void CloseProfileMatchDetail()
     {
         ProfileMatchDetail = null;
+    }
+
+    [RelayCommand]
+    private void ExportProfileMatches()
+    {
+        if (_visibleProfileEntries.Count == 0)
+        {
+            LastCommandResult = "No matches to export";
+            return;
+        }
+
+        try
+        {
+            var directory = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Pickwise",
+                "exports");
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, $"match-history-{DateTime.Now:yyyyMMdd-HHmmss}.csv");
+            File.WriteAllText(path, MatchHistoryCsv.Build(_visibleProfileEntries.Select(entry => entry with { Champion = ChampionName(entry.ChampionId) })));
+            LastExportPath = path;
+            LastCommandResult = $"Exported {_visibleProfileEntries.Count} matches";
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            LastCommandResult = exception.Message;
+        }
     }
 
     [RelayCommand]
@@ -1135,6 +1368,45 @@ public partial class MainViewModel : ViewModelBase
     [RelayCommand(CanExecute = nameof(CanSwapBenchChampion))]
     private Task SwapBenchChampionAsync() => RunChampionCommandAsync(_lcu.SwapBenchChampionAsync, "Swapped bench champion");
 
+    [RelayCommand(CanExecute = nameof(CanApplySummonerSpells))]
+    private Task ApplySummonerSpellsAsync() =>
+        RunCommandAsync(
+            token => _lcu.ApplySummonerSpellsAsync((int)SelectedChampionSpell1.Id, (int)SelectedChampionSpell2.Id, token),
+            "Summoner spells applied");
+
+    [RelayCommand(CanExecute = nameof(CanApplyRunePage))]
+    private async Task ApplyRunePageAsync(RunePage? page)
+    {
+        if (page is null)
+        {
+            return;
+        }
+
+        var message = $"Applied rune page {page.DisplayName}";
+        await RunCommandAsync(token => _lcu.SelectRunePageAsync(page.Id, token), message);
+        if (LastCommandResult == message)
+        {
+            RunePages = RunePages
+                .Select(candidate => candidate.Id == page.Id
+                    ? candidate with { Current = true, IsActive = true }
+                    : candidate with { Current = false, IsActive = false })
+                .ToList();
+        }
+    }
+
+    [RelayCommand]
+    private void OpenReleasesPage()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://github.com/txqt/Pickwise/releases") { UseShellExecute = true });
+        }
+        catch (Exception exception)
+        {
+            _log.Error("Opening releases page failed", exception);
+        }
+    }
+
     [RelayCommand]
     private Task AcceptTradeAsync(ChampionTradeRequest trade) =>
         RunCommandAsync(token => _lcu.AcceptTradeAsync(trade.Id, token), "Accepted trade");
@@ -1164,7 +1436,7 @@ public partial class MainViewModel : ViewModelBase
                 Apply(new(AppPhase.Error, null, null, null, null, null, [], [], [], [], "Polling failed; see diagnostic log"));
             }
 
-            await Task.Delay(PollingDelayFor(Phase, Screen, _currentLobbyState is not null || LobbyMembers.Count > 0), cancellationToken).ConfigureAwait(false);
+            await WaitForNextPollAsync(cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -1175,6 +1447,30 @@ public partial class MainViewModel : ViewModelBase
         screen == "Ready" && hasLobby ? TimeSpan.FromSeconds(2) :
         phase == AppPhase.Connected ? TimeSpan.FromSeconds(8) :
         TimeSpan.FromSeconds(3);
+
+    /// <summary>Wake the poll loop early; called from the LCU event stream.</summary>
+    public void RequestRefresh() => _refreshSignal.TrySetResult();
+
+    private static TaskCompletionSource NewRefreshSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private async Task WaitForNextPollAsync(CancellationToken cancellationToken)
+    {
+        var signal = _refreshSignal;
+        if (!signal.Task.IsCompleted)
+        {
+            await Task.WhenAny(
+                Task.Delay(PollingDelayFor(Phase, Screen, _currentLobbyState is not null || LobbyMembers.Count > 0), cancellationToken),
+                signal.Task);
+        }
+
+        if (signal.Task.IsCompleted)
+        {
+            Interlocked.CompareExchange(ref _refreshSignal, NewRefreshSignal(), signal);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+    }
 
     private async Task LoadChampionIconsAsync(CancellationToken cancellationToken)
     {
@@ -1426,6 +1722,15 @@ public partial class MainViewModel : ViewModelBase
     private void ApplyChampionSelectState(LcuSnapshot snapshot)
     {
         _currentChampionSelectSession = snapshot.ChampionSelect;
+        ApplyPendingRunePages();
+        if (snapshot.ChampionSelect is null)
+        {
+            ResetRunePages();
+        }
+        else
+        {
+            EnsureRunePagesLoaded();
+        }
         _championAvailability = snapshot.ChampionAvailability
             ?? (IsLoLClassic(snapshot.Gameflow)
                 ? ChampionSelectAvailability.Unavailable("Đang tải bể tướng…")
@@ -1445,10 +1750,13 @@ public partial class MainViewModel : ViewModelBase
         IsRandomCardChampionSelect = IsRandomCardChampionSelectSession(snapshot);
         RandomCardChampionSelectLabel = IsAramChampionSelect ? "ARAM" : "Random Pick";
         ChampionSelectTimeline = GetChampionSelectTimeline(snapshot.ChampionSelect);
+        ChampionSelectTimeLeft = FormatChampionSelectTimeLeft(snapshot.ChampionSelect);
+        RefreshChampionPickrate();
         TradeRequests = snapshot.TradeRequests.Where(trade => trade.IsPending).ToList();
 
         var localChampionId = snapshot.ChampionSelect?.LocalPlayer?.ChampionId ?? 0;
         _currentChampionSelectChampionId = localChampionId;
+        UpdateChampionLoadoutInfo(snapshot);
         CurrentChampion = localChampionId > 0 && _championTilesById.TryGetValue(localChampionId, out var localChampion)
             ? localChampion.Name
             : "No champion selected";
@@ -1472,6 +1780,251 @@ public partial class MainViewModel : ViewModelBase
         SwapBenchChampionCommand.NotifyCanExecuteChanged();
         PickCommand.NotifyCanExecuteChanged();
         BanCommand.NotifyCanExecuteChanged();
+    }
+
+    private void EnsureRunePagesLoaded()
+    {
+        if (_runePagesLoadAttempted)
+        {
+            return;
+        }
+
+        _runePagesLoadAttempted = true;
+        var token = _polling.Token;
+        _ = Task.Run(() => LoadRunePagesAsync(token));
+    }
+
+    private void ResetRunePages()
+    {
+        _runePagesLoadAttempted = false;
+        _pendingRunePages = null;
+        if (RunePages.Count > 0)
+        {
+            RunePages = [];
+        }
+    }
+
+    private void ApplyPendingRunePages()
+    {
+        var pages = _pendingRunePages;
+        if (pages is null)
+        {
+            return;
+        }
+
+        _pendingRunePages = null;
+        RunePages = pages;
+    }
+
+    private async Task LoadRunePagesAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var pages = await _lcu.GetRunePagesAsync(timeout.Token).ConfigureAwait(false);
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            _pendingRunePages = pages;
+            if (Dispatcher.UIThread.CheckAccess())
+            {
+                ApplyPendingRunePages();
+            }
+            else
+            {
+                Dispatcher.UIThread.Post(ApplyPendingRunePages);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            _log.Error("Rune page loading failed", exception);
+        }
+    }
+
+    private void RefreshChampionPickrate()
+    {
+        var championId = SelectedChampion?.ChampionId ?? 0;
+        ChampionPickrateTitle = championId > 0
+            ? $"Your Pickrate Sample - {ChampionName(championId)}"
+            : "Your Pickrate Sample";
+        ChampionPickrateStats = championId > 0
+            ? MatchPickrateCalculator.FromPerks(_currentSummonerMatchSample, championId)
+            : [];
+        OnPropertyChanged(nameof(IsChampionPickratePanelVisible));
+        OnPropertyChanged(nameof(ChampionPickrateEmptyText));
+    }
+
+    private void UpdateChampionLoadoutInfo(LcuSnapshot snapshot)
+    {
+        ApplyPendingChampionLoadout();
+        if (snapshot.ChampionSelect is null)
+        {
+            _championMasteryChampionId = 0;
+            _championSelectRankSummonerId = null;
+            _pendingChampionMastery = null;
+            _pendingChampionSelectRank = null;
+            ChampionMasteryText = "";
+            ChampionSelectRank = "";
+            return;
+        }
+
+        var championId = _currentChampionSelectChampionId;
+        if (championId > 0 && championId != _championMasteryChampionId)
+        {
+            _championMasteryChampionId = championId;
+            ChampionMasteryText = "";
+            _ = Task.Run(() => LoadChampionMasteryAsync(championId, _polling.Token));
+        }
+
+        if (snapshot.Summoner?.SummonerId is { } summonerId && summonerId != _championSelectRankSummonerId)
+        {
+            _championSelectRankSummonerId = summonerId;
+            ChampionSelectRank = "";
+            _ = Task.Run(() => LoadChampionSelectRankAsync(summonerId, _polling.Token));
+        }
+    }
+
+    private async Task LoadChampionMasteryAsync(int championId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var mastery = await _lcu.GetChampionMasteryAsync(championId, timeout.Token).ConfigureAwait(false);
+            // Dispatcher.Post does not run without a dispatcher loop in tests: apply on the next poll instead.
+            _pendingChampionMastery = (championId, mastery?.Text ?? "");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            _log.Error("Champion mastery loading failed", exception);
+        }
+    }
+
+    private async Task LoadChampionSelectRankAsync(long summonerId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            var ranked = await _lcu.GetRankedSummaryAsync(summonerId, timeout.Token).ConfigureAwait(false);
+            _pendingChampionSelectRank = (summonerId, ranked?.Text ?? "Unranked");
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception exception)
+        {
+            _log.Error("Champion select rank loading failed", exception);
+        }
+    }
+
+    private void UpdateSessionSummary() =>
+        SessionSummary = _sessionTracker.Summary(DateTime.UtcNow);
+
+    public static string FormatQueueTime(TimeSpan elapsed) =>
+        $"{(int)elapsed.TotalMinutes}:{elapsed.Seconds:00}";
+
+    private void UpdateQueueTimer(MatchmakingState? matchmaking)
+    {
+        var searching = matchmaking?.IsSearching == true;
+        if (searching)
+        {
+            if (_queueStartedAt is null)
+            {
+                _queueStartedAt = DateTimeOffset.UtcNow - (matchmaking?.Elapsed ?? TimeSpan.Zero);
+                _queueModeLabel = _currentLobbyState?.GameConfig?.QueueId is { } queueId
+                    ? _gameModeCatalog.All.FirstOrDefault(mode => mode.QueueId == queueId)?.Name ?? $"Queue {queueId}"
+                    : "Queue";
+                OnPropertyChanged(nameof(IsQueueActive));
+            }
+
+            QueueTimeText = FormatQueueTime(DateTimeOffset.UtcNow - _queueStartedAt.Value);
+            QueueEstimateText = matchmaking?.Estimate is { } estimate
+                ? $"Estimated ~{FormatQueueTime(estimate)}"
+                : "";
+            return;
+        }
+
+        if (_queueStartedAt is { } started)
+        {
+            _queueHistory.Insert(0, $"{_queueModeLabel} · {FormatQueueTime(DateTimeOffset.UtcNow - started)}");
+            if (_queueHistory.Count > 5)
+            {
+                _queueHistory.RemoveAt(_queueHistory.Count - 1);
+            }
+
+            QueueHistoryItems = _queueHistory.ToList();
+            _queueStartedAt = null;
+            OnPropertyChanged(nameof(IsQueueActive));
+        }
+
+        QueueTimeText = "";
+        QueueEstimateText = "";
+    }
+
+    private void ApplyPendingChampionLoadout()
+    {
+        if (_pendingChampionMastery is { } mastery)
+        {
+            _pendingChampionMastery = null;
+            if (mastery.ChampionId == _championMasteryChampionId)
+            {
+                ChampionMasteryText = mastery.Text;
+            }
+        }
+
+        if (_pendingChampionSelectRank is { } rank)
+        {
+            _pendingChampionSelectRank = null;
+            if (rank.SummonerId == _championSelectRankSummonerId)
+            {
+                ChampionSelectRank = rank.Text;
+            }
+        }
+    }
+
+    private void StartPostGameRecap()
+    {
+        _postGameRecapPending = true;
+        if (!string.IsNullOrWhiteSpace(_currentSummoner?.Puuid))
+        {
+            // Force a history reload so the finished game lands in the session tally.
+            _currentSummonerMatchSamplePuuid = null;
+            EnsureCurrentSummonerMatchSample(_currentSummoner);
+        }
+
+        if (Screen == "ActiveGame")
+        {
+            _ = OpenCurrentSummonerProfileAsync();
+        }
+        else
+        {
+            IsPostGameRecapVisible = true;
+            _postGameRecapPending = false;
+        }
+    }
+
+    public static string FormatChampionSelectTimeLeft(ChampionSelectSession? session) =>
+        session?.Timer is null ? "" : FormatChampionSelectTimeLeft(session.Timer.AdjustedTimeLeftInPhase);
+
+    public static string FormatChampionSelectTimeLeft(long adjustedTimeLeftInPhaseMs)
+    {
+        if (adjustedTimeLeftInPhaseMs <= 0)
+        {
+            return "";
+        }
+
+        var seconds = (int)Math.Ceiling(adjustedTimeLeftInPhaseMs / 1000.0);
+        return TimeSpan.FromSeconds(seconds).ToString(@"m\:ss");
     }
 
     private static string GetChampionSelectTimeline(ChampionSelectSession? session)
@@ -1584,10 +2137,20 @@ public partial class MainViewModel : ViewModelBase
         }
 
         Phase = snapshot.Phase;
+        var previousPhase = _previousPhase;
+        _previousPhase = snapshot.Phase;
+        if (snapshot.Phase is AppPhase.WaitingForLeagueClient or AppPhase.Error
+            && Screen is "ChampionSelect" or "ActiveGame" or "Ready")
+        {
+            // League Client closed or restarted: stop showing a screen whose data is now stale.
+            Screen = "Home";
+        }
+
         Status = snapshot.Message;
         _currentSummoner = snapshot.Summoner;
         EnsureCurrentSummonerMatchSample(snapshot.Summoner);
         _currentLobbyState = snapshot.Lobby;
+        UpdateQueueTimer(snapshot.Matchmaking);
         OnPropertyChanged(nameof(HasCurrentLobby));
         OnPropertyChanged(nameof(IsAramMayhemLobby));
         RefreshAramMayhemLobbyHistory();
@@ -1619,6 +2182,11 @@ public partial class MainViewModel : ViewModelBase
         LeaveLobbyCommand.NotifyCanExecuteChanged();
         PickCommand.NotifyCanExecuteChanged();
         BanCommand.NotifyCanExecuteChanged();
+        UpdateSessionSummary();
+        if (previousPhase == AppPhase.ActiveGame && snapshot.Phase != AppPhase.ActiveGame)
+        {
+            StartPostGameRecap();
+        }
     }
 
     private void ApplyLobbySetupState(LobbyState? lobby)
@@ -1974,6 +2542,8 @@ public partial class MainViewModel : ViewModelBase
 
                 _currentSummonerMatchSample = matches;
                 _currentSummonerMatchSampleLoading = false;
+                _sessionTracker.Observe(matches);
+                UpdateSessionSummary();
                 RefreshAramMayhemAugmentStats();
                 RefreshAramMayhemLobbyHistory();
                 RefreshAramMayhemGlobalStats();
@@ -2226,6 +2796,8 @@ public partial class MainViewModel : ViewModelBase
 
     private async Task OpenProfileAsync(SummonerProfile profile)
     {
+        IsPostGameRecapVisible = _postGameRecapPending;
+        _postGameRecapPending = false;
         if (Screen != "Profile")
         {
             _profileBackScreen = Screen;
@@ -2233,6 +2805,10 @@ public partial class MainViewModel : ViewModelBase
 
         SelectedProfile = ProfilePanelViewModel.From(profile, "Ranked unavailable");
         ProfileMatches = [];
+        _profileMatchEntries = [];
+        _visibleProfileEntries = [];
+        _profileMatchAverages = null;
+        LastExportPath = "";
         SelectedProfileMatch = null;
         ProfileMatchDetail = null;
         Screen = "Profile";
@@ -2262,17 +2838,40 @@ public partial class MainViewModel : ViewModelBase
             var matchHistory = string.IsNullOrWhiteSpace(fetched.Puuid)
                 ? []
                 : await _lcu.GetMatchHistoryAsync(fetched.Puuid, timeout.Token);
-            ProfileMatches = matchHistory
-                .Select(entry => ProfileMatchViewModel.From(entry, _championTilesById, SummonerSpellOptions))
+            _profileMatchEntries = matchHistory;
+            _profileMatchAverages = MatchAverageCalculator.Average(matchHistory);
+            ProfileQueues = new[] { "All" }
+                .Concat(matchHistory
+                    .Select(entry => entry.Queue)
+                    .Where(queue => !string.IsNullOrWhiteSpace(queue))
+                    .Distinct()
+                    .OrderBy(queue => queue))
                 .ToList();
-            if (ProfileMatches.Count > 0)
-            {
-                _ = Task.Run(() => LoadProfileMatchItemIconsAsync(ProfileMatches, _polling.Token));
-            }
+            ProfileChampionFilter = "";
+            ProfileQueueFilter = "All";
+            RefreshProfileMatches();
         }
         catch (Exception exception)
         {
             _log.Error("Summoner profile lookup failed", exception);
+        }
+    }
+
+    private void RefreshProfileMatches()
+    {
+        var championFilter = ProfileChampionFilter.Trim();
+        _visibleProfileEntries = _profileMatchEntries
+            .Where(entry => string.IsNullOrWhiteSpace(championFilter)
+                || ChampionName(entry.ChampionId).Contains(championFilter, StringComparison.OrdinalIgnoreCase)
+                || entry.Champion.Contains(championFilter, StringComparison.OrdinalIgnoreCase))
+            .Where(entry => ProfileQueueFilter == "All" || entry.Queue == ProfileQueueFilter)
+            .ToList();
+        ProfileMatches = _visibleProfileEntries
+            .Select(entry => ProfileMatchViewModel.From(entry, _championTilesById, SummonerSpellOptions, _profileMatchAverages))
+            .ToList();
+        if (ProfileMatches.Count > 0)
+        {
+            _ = Task.Run(() => LoadProfileMatchItemIconsAsync(ProfileMatches, _polling.Token));
         }
     }
 
@@ -2815,7 +3414,8 @@ public partial class ProfileMatchViewModel : ViewModelBase
         IReadOnlyList<MatchAwardViewModel> awards,
         MatchAwardViewModel? viewerAward,
         string duration,
-        string playedAt)
+        string playedAt,
+        IReadOnlyList<MatchMetricDelta> deltas)
     {
         Champion = champion;
         ChampionIcon = championIcon;
@@ -2831,6 +3431,7 @@ public partial class ProfileMatchViewModel : ViewModelBase
         ViewerAward = viewerAward;
         Duration = duration;
         PlayedAt = playedAt;
+        Deltas = deltas;
     }
 
     public string Champion { get; }
@@ -2859,6 +3460,8 @@ public partial class ProfileMatchViewModel : ViewModelBase
             : [new("Players", Awards)];
     public string Duration { get; }
     public string PlayedAt { get; }
+    public IReadOnlyList<MatchMetricDelta> Deltas { get; }
+    public bool HasDeltas => Deltas.Count > 0;
     public bool HasChampionIcon => ChampionIcon is not null;
     public bool HasNoChampionIcon => ChampionIcon is null;
     public bool IsWin => Result == "Win";
@@ -2873,7 +3476,7 @@ public partial class ProfileMatchViewModel : ViewModelBase
     [ObservableProperty]
     private bool _isExpanded;
 
-    public static ProfileMatchViewModel From(MatchHistoryEntry entry, IReadOnlyDictionary<int, ChampionTileViewModel> champions, IReadOnlyList<SummonerSpellOptionViewModel> spellOptions)
+    public static ProfileMatchViewModel From(MatchHistoryEntry entry, IReadOnlyDictionary<int, ChampionTileViewModel> champions, IReadOnlyList<SummonerSpellOptionViewModel> spellOptions, MatchAverages? averages = null)
     {
         var champion = champions.TryGetValue(entry.ChampionId, out var tile) ? tile : null;
         var spells = new[]
@@ -2915,7 +3518,8 @@ public partial class ProfileMatchViewModel : ViewModelBase
             awards,
             viewerAward,
             entry.Duration,
-            entry.PlayedAt);
+            entry.PlayedAt,
+            averages is null ? [] : MatchAverageCalculator.Deltas(entry, averages));
     }
 
     private static string KdaRatio(int kills, int deaths, int assists) =>

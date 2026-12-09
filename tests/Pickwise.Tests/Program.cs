@@ -39,6 +39,10 @@ AssertFiveVFiveDoubleClickPicksChampion();
 AssertFiveVFiveBanPhaseCanDeclareChampion();
 AssertBanWarningUsesAllyHovers();
 AssertChampionSelectTimelineLabels();
+AssertChampionSelectTimerAndPickrate();
+AssertChampionSelectLoadoutCommandsCallLcu();
+AssertMatchDetailDeltasUseRecentAverage();
+AssertStartWithWindowsPersistsAndRegisters();
 AssertFavoritesSortFirst();
 AssertQuickBansRespectAvailability();
 AssertTradeCommandsCallLcu();
@@ -92,6 +96,14 @@ AssertLoLClassicQueueFixture();
 AssertGameflowClassicFixture();
 AssertAuthoritativeChampionPools();
 AssertLcuLockfileParserWorks();
+AssertSessionTrackerCountsMatchesAfterStart();
+AssertChampionSelectShowsMasteryAndRank();
+AssertClientRestartResetsScreenAndRecovers();
+AssertPostGameRecapOpensProfile();
+AssertQueueTimerTracksSearchAndHistory();
+AssertProfileFiltersAndExportsMatches();
+AssertLocalizationTranslatesAndFallsBack();
+AssertLcuEventStreamParsesEvents();
 AssertConstructorDoesNotBlockOnSlowLcu();
 Console.WriteLine("Pickwise self-checks passed.");
 
@@ -329,6 +341,45 @@ static void AssertChampionSelectTimelineLabels()
     Assert(TimelineForSnapshot(planning) == "Declaring", "planning phase with open pick is declare phase");
 }
 
+static void AssertChampionSelectTimerAndPickrate()
+{
+    Assert(MainViewModel.FormatChampionSelectTimeLeft((ChampionSelectSession?)null) == "", "champion select timer hides without a session");
+    Assert(MainViewModel.FormatChampionSelectTimeLeft(0) == "", "champion select timer hides at zero");
+    Assert(MainViewModel.FormatChampionSelectTimeLeft(1_000) == "0:01", "champion select timer shows whole seconds");
+    Assert(MainViewModel.FormatChampionSelectTimeLeft(90_000) == "1:30", "champion select timer formats minutes and seconds");
+    Assert(MainViewModel.FormatChampionSelectTimeLeft(125_500) == "2:06", "champion select timer rounds partial seconds up");
+
+    var session = new ChampionSelectSession(
+        0,
+        [[new ChampionSelectAction(0, 0, "ban", 0, false, true)]],
+        [], [], new ChampionSelectBans([], []), null, false, false, false)
+    {
+        Timer = new ChampionSelectTimer("BAN_PICK", 45_000)
+    };
+    var viewModel = new MainViewModel(new SlowLcuClient(), new LocalDiagnosticLog(), TempPreferences());
+    ApplySnapshot(viewModel, new(AppPhase.ChampionSelect, null, null, session, null, null, [], [103], [], [], "select"));
+    Assert(viewModel.ChampionSelectTimeLeft == "0:45", "champion select timer reads the LCU adjusted time left");
+    Assert(viewModel.HasChampionSelectTimeLeft, "champion select timer is visible when the LCU provides a timer");
+
+    var matches = new[]
+    {
+        new MatchHistoryEntry(103, "Ahri", "CLASSIC", true, 1, 1, 1, 10, 1000, 1000, 1, 4, 14, [], "10:00", "Recent", PerkIds: [8128, 8005]),
+        new MatchHistoryEntry(103, "Ahri", "CLASSIC", false, 1, 1, 1, 10, 1000, 1000, 1, 4, 14, [], "10:00", "Recent", PerkIds: [8128])
+    };
+    SetPrivateField(viewModel, "_currentSummonerMatchSample", matches);
+    viewModel.SelectedChampionTile = viewModel.Champions.Single(tile => tile.Champion.ChampionId == 103);
+
+    Assert(viewModel.IsChampionPickratePanelVisible, "5v5 champion select shows the Pickrate Sample panel");
+    Assert(viewModel.ChampionPickrateStats.Count == 2, "Pickrate Sample lists each sampled rune once");
+    Assert(viewModel.ChampionPickrateStats[0].Id == 8128, "Pickrate Sample ranks the most common rune first");
+    Assert(viewModel.ChampionPickrateStats[0].Picks == 2, "Pickrate Sample counts rune appearances");
+    Assert(viewModel.ChampionPickrateTitle.Contains("Ahri"), "Pickrate Sample title names the selected champion");
+    Assert(viewModel.ChampionPickrateStats[0].Text.Contains("sampled matches"), "Pickrate Sample stays popularity-only");
+
+    viewModel.SelectedChampionTile = null;
+    Assert(!viewModel.IsChampionPickratePanelVisible, "Pickrate Sample panel hides without a selected champion");
+}
+
 static string TimelineFor(ILcuClient lcu)
 {
     var viewModel = new MainViewModel(lcu, new LocalDiagnosticLog(), TempPreferences());
@@ -378,6 +429,61 @@ static void AssertTradeCommandsCallLcu()
 
     Assert(lcu.AcceptedTradeId == 7, "accept trade calls LCU with trade id");
     Assert(lcu.DeclinedTradeId == 7, "decline trade calls LCU with trade id");
+}
+
+static void AssertChampionSelectLoadoutCommandsCallLcu()
+{
+    var lcu = new FiveVFiveLcuClient(runePages: [new RunePage(11, "Domination", true), new RunePage(22, "Resolve", false)]);
+    var viewModel = new MainViewModel(lcu, new LocalDiagnosticLog(), TempPreferences());
+    WaitUntil(() => viewModel.Phase == AppPhase.ChampionSelect, "champion select snapshot applies");
+    WaitUntil(() => viewModel.HasRunePages, "rune pages load during champion select");
+    viewModel.SelectedChampionSpell1 = viewModel.SummonerSpellOptions.Single(spell => spell.Id == 14);
+    viewModel.SelectedChampionSpell2 = viewModel.SummonerSpellOptions.Single(spell => spell.Id == 4);
+    Assert(viewModel.CanApplySummonerSpells, "spell apply is enabled with two distinct spells");
+    viewModel.ApplySummonerSpellsCommand.Execute(null);
+    WaitUntil(() => lcu.AppliedSpell1 == 14, "apply spells calls LCU");
+    Assert(lcu.AppliedSpell2 == 4, "apply spells sends both spell ids");
+    var page = viewModel.RunePages.Single(candidate => !candidate.IsCurrentPage);
+    Assert(viewModel.CanApplyRunePage(page), "non-current rune page can be applied");
+    viewModel.ApplyRunePageCommand.Execute(page);
+    WaitUntil(() => lcu.SelectedRunePageId == page.Id, "apply rune page calls LCU");
+    WaitUntil(() => viewModel.RunePages.Single(candidate => candidate.Id == page.Id).IsCurrentPage, "applied rune page becomes current");
+    Assert(!viewModel.CanApplyRunePage(viewModel.RunePages.Single(candidate => candidate.Id == page.Id)), "current rune page is not re-applied");
+}
+
+static void AssertMatchDetailDeltasUseRecentAverage()
+{
+    var first = new MatchHistoryEntry(103, "Ahri", "CLASSIC", true, 10, 2, 5, 200, 12000, 20000, 1, 4, 14, [], "30:00", "Recent");
+    var second = new MatchHistoryEntry(103, "Ahri", "CLASSIC", false, 2, 8, 2, 100, 8000, 10000, 1, 4, 14, [], "30:00", "Recent");
+    var averages = MatchAverageCalculator.Average([first, second]);
+    Assert(Math.Abs(averages.Kda - 4) < 0.0001, "recent KDA average uses each match ratio");
+    Assert(averages.CreepScore == 150 && averages.GoldEarned == 10000 && averages.DamageDealt == 15000, "recent averages cover CS, gold, and damage");
+    var deltas = MatchAverageCalculator.Deltas(first, averages);
+    Assert(deltas.Count == 4, "match detail exposes four metric deltas");
+    var kda = deltas.Single(delta => delta.Label == "KDA");
+    Assert(kda.IsHigher && kda.DeltaText == "+3.50", "KDA delta compares against the recent average");
+    Assert(kda.DisplayText.Contains("vs your avg 4.00"), "delta text names the recent average");
+    Assert(deltas.Single(delta => delta.Label == "CS").Delta == 50, "CS delta compares against the recent average");
+    Assert(deltas.Single(delta => delta.Label == "Gold").Delta == 2000, "gold delta compares against the recent average");
+    Assert(deltas.Single(delta => delta.Label == "Damage").Delta == 5000, "damage delta compares against the recent average");
+    var detail = ProfileMatchViewModel.From(first, new Dictionary<int, ChampionTileViewModel>(), [], averages);
+    Assert(detail.HasDeltas && detail.Deltas.Count == 4, "match detail view model carries the deltas");
+    Assert(MatchAverageCalculator.Deltas(first, new MatchAverages(0, 0, 0, 0, 0)).Count == 0, "no delta without a sample");
+}
+
+static void AssertStartWithWindowsPersistsAndRegisters()
+{
+    var store = TempPreferences();
+    var startup = new FakeStartupRegistration();
+    var viewModel = new MainViewModel(new SlowLcuClient(), new LocalDiagnosticLog(), store, startup);
+    Assert(!viewModel.StartWithWindows, "start with Windows defaults off");
+    viewModel.StartWithWindows = true;
+    Assert(startup.Enabled && startup.ApplyCount == 1, "enabling start with Windows registers startup");
+    Assert(store.Load().StartWithWindows, "enabled start with Windows persists as a local preference");
+    Assert(viewModel.LastCommandResult == "Start with Windows enabled", "enabling start with Windows reports success");
+    viewModel.StartWithWindows = false;
+    Assert(!startup.Enabled && startup.ApplyCount == 2, "disabling start with Windows unregisters startup");
+    Assert(!store.Load().StartWithWindows, "disabled start with Windows persists as a local preference");
 }
 
 static void AssertMatchAwardsRankAllPlayers()
@@ -1426,6 +1532,176 @@ static void AssertLcuLockfileParserWorks()
     Assert(LcuConnection.TryParse("bad") is null, "rejects invalid lockfile");
 }
 
+static void AssertSessionTrackerCountsMatchesAfterStart()
+{
+    var start = new DateTime(2026, 1, 1, 12, 0, 0, DateTimeKind.Utc);
+    var tracker = new SessionTracker(start);
+    MatchHistoryEntry Match(string playedAt, bool win) =>
+        new(103, "Ahri", "CLASSIC", win, 1, 1, 1, 10, 1000, 1000, 1, 4, 14, [], "10:00", playedAt);
+
+    tracker.Observe([Match("2025-12-31T20:00:00Z", true), Match("2026-01-01T11:59:00Z", false)]);
+    Assert(tracker.Matches == 0, "session tracker ignores matches played before the session started");
+
+    tracker.Observe([Match("2026-01-01T12:05:00Z", true), Match("2025-12-31T20:00:00Z", true)]);
+    Assert(tracker.Matches == 1 && tracker.Wins == 1, "session tracker counts a new match once");
+    Assert(tracker.Streak == 1, "session tracker reports the newest win streak");
+
+    tracker.Observe([Match("2026-01-01T12:10:00Z", false), Match("2026-01-01T12:05:00Z", true)]);
+    Assert(tracker.Matches == 2 && tracker.Losses == 1, "session tracker counts a new loss");
+    Assert(tracker.Streak == -1, "session tracker streak follows the newest result");
+    var summary = tracker.Summary(start.AddHours(1));
+    Assert(summary.Contains("2 matches") && summary.Contains("1W 1L") && summary.Contains("1h 00m"), "session summary shows tallies and duration");
+}
+
+static void AssertChampionSelectShowsMasteryAndRank()
+{
+    var lcu = new FiveVFiveLcuClient(
+        localChampionId: 103,
+        mastery: new ChampionMastery(103, 7, 245300),
+        ranked: new RankedSummary("RANKED_SOLO_5x5: GOLD II - 44 LP"));
+    var viewModel = new MainViewModel(lcu, new LocalDiagnosticLog(), TempPreferences());
+
+    WaitUntil(() => viewModel.ChampionMasteryText.Contains("Mastery 7"), "champion mastery loads during champion select");
+    Assert(viewModel.ChampionMasteryText.Contains("245,300"), "champion mastery shows points");
+    WaitUntil(() => viewModel.HasChampionSelectRank, "ranked summary loads during champion select");
+    Assert(viewModel.ChampionSelectRank.Contains("GOLD II"), "champion select shows the current rank");
+}
+
+static void AssertClientRestartResetsScreenAndRecovers()
+{
+    var viewModel = new MainViewModel(new SlowLcuClient(), new LocalDiagnosticLog(), TempPreferences());
+    var session = new ChampionSelectSession(
+        0,
+        [[new ChampionSelectAction(0, 0, "pick", 0, false, true)]],
+        [], [], new ChampionSelectBans([], []), null, false, false, false);
+    ApplySnapshot(viewModel, new LcuSnapshot(AppPhase.ChampionSelect, null, null, session, null, null, [], [103], [], [], "select"));
+    Assert(viewModel.IsChampionSelectScreen, "champion select opens before the client disconnects");
+
+    ApplySnapshot(viewModel, new LcuSnapshot(AppPhase.WaitingForLeagueClient, null, null, null, null, null, [], [], [], [], "Waiting for League Client"));
+    Assert(viewModel.IsHomeScreen, "client disconnect returns home instead of keeping a stale screen");
+
+    ApplySnapshot(viewModel, new LcuSnapshot(AppPhase.Connected, new CurrentSummoner(1, "Local", "Local", "NA1", 30, 11, "local-puuid"), null, null, null, null, [], [], [], [], "Connected"));
+    Assert(viewModel.Phase == AppPhase.Connected, "client reconnect recovers without an app restart");
+    Assert(viewModel.IsHomeScreen, "reconnected client stays on a valid screen");
+}
+
+static void AssertPostGameRecapOpensProfile()
+{
+    var viewModel = new MainViewModel(new ProfileLcuClient(hasLobby: false), new LocalDiagnosticLog(), TempPreferences());
+    WaitUntil(() => viewModel.Phase == AppPhase.Connected, "connected snapshot applies before the game");
+    var summoner = new CurrentSummoner(1, "Local", "Local", "NA1", 30, 11, "local-puuid");
+    var activeGame = new ActiveGameState(
+        new LiveGameStats("CLASSIC", 125, "Summoner's Rift"),
+        new LiveActivePlayer("Local", new LiveChampionStats(9), 1234, null),
+        []);
+
+    ApplySnapshot(viewModel, new(AppPhase.ActiveGame, summoner, null, null, new GameflowSession(null) { Phase = "InProgress" }, null, [], [], [], [], "in game", activeGame));
+    Assert(viewModel.IsActiveGameScreen, "active game opens before the recap");
+
+    ApplySnapshot(viewModel, new(AppPhase.Connected, summoner, null, null, null, null, [], [], [], [], "Connected"));
+    WaitUntil(() => viewModel.IsProfileScreen, "post-game recap opens the current summoner profile");
+    Assert(viewModel.IsPostGameRecapVisible, "post-game recap banner is visible");
+    Assert(viewModel.ProfileMatches.Count > 0, "post-game recap shows the latest matches");
+
+    viewModel.BackCommand.Execute(null);
+    Assert(!viewModel.IsPostGameRecapVisible, "leaving the recap clears the banner");
+}
+
+static void AssertQueueTimerTracksSearchAndHistory()
+{
+    var viewModel = new MainViewModel(new SlowLcuClient(), new LocalDiagnosticLog(), TempPreferences());
+    var summoner = new CurrentSummoner(1, "Local", "Local", "NA1", 30, 11, "local-puuid");
+    var lobby = new LobbyState(true, new LobbyGameConfig(450, "ARAM", false), null, null);
+
+    ApplySnapshot(viewModel, new(AppPhase.Connected, summoner, null, null, null, lobby, [], [], [], [], "connected", Matchmaking: new MatchmakingState("Searching", 83, 120, true)));
+    Assert(viewModel.IsQueueActive, "queue timer starts while matchmaking searches");
+    Assert(viewModel.QueueTimeText == "1:23", "queue timer uses the LCU time in queue");
+    Assert(viewModel.QueueEstimateText.Contains("2:00"), "queue timer shows the LCU estimate");
+
+    ApplySnapshot(viewModel, new(AppPhase.Connected, summoner, null, null, null, lobby, [], [], [], [], "connected", Matchmaking: new MatchmakingState("Invalid", 0, 0, false)));
+    Assert(!viewModel.IsQueueActive, "queue timer stops when matchmaking ends");
+    Assert(viewModel.HasQueueHistory, "queue history keeps the finished search");
+    Assert(viewModel.QueueHistoryItems[0].StartsWith("ARAM"), "queue history names the mode");
+    Assert(MainViewModel.FormatQueueTime(TimeSpan.FromSeconds(65)) == "1:05", "queue time formats minutes and seconds");
+}
+
+static void AssertProfileFiltersAndExportsMatches()
+{
+    var viewModel = new MainViewModel(new ProfileLcuClient(hasLobby: false), new LocalDiagnosticLog(), TempPreferences());
+    WaitUntil(() => viewModel.Phase == AppPhase.Connected, "connected snapshot applies before profile filter");
+    viewModel.OpenCurrentSummonerProfileCommand.Execute(null);
+    WaitUntil(() => viewModel.ProfileMatches.Count == 2, "profile loads matches before filtering");
+
+    Assert(viewModel.ProfileQueues.SequenceEqual(["All", "Normal Draft", "Ranked Solo/Duo"]), "profile queues list is built from match history");
+    viewModel.ProfileChampionFilter = "ahri";
+    Assert(viewModel.ProfileMatches.Count == 1 && viewModel.ProfileMatches[0].Champion == "Ahri", "champion filter narrows matches case-insensitively");
+    viewModel.ProfileChampionFilter = "";
+    viewModel.ProfileQueueFilter = "Normal Draft";
+    Assert(viewModel.ProfileMatches.Count == 1 && viewModel.ProfileMatches[0].Queue == "Normal Draft", "queue filter narrows matches");
+    viewModel.ProfileQueueFilter = "All";
+
+    viewModel.ExportProfileMatchesCommand.Execute(null);
+    Assert(File.Exists(viewModel.LastExportPath), "export writes a CSV file");
+    var lines = File.ReadAllLines(viewModel.LastExportPath);
+    Assert(lines.Length == 3 && lines[0] == MatchHistoryCsv.Header, "export contains a header and one row per match");
+    Assert(lines[1].Contains("Ahri"), "export row contains the champion");
+    File.Delete(viewModel.LastExportPath);
+
+    var escaped = MatchHistoryCsv.Build([new MatchHistoryEntry(103, "Ahri, the Fox", "ARAM", true, 1, 2, 3, 4, 5, 6, 7, 8, 9, [], "10:00", "Recent")]);
+    Assert(escaped.Contains("\"Ahri, the Fox\""), "CSV escapes values with commas");
+}
+
+static void AssertLocalizationTranslatesAndFallsBack()
+{
+    Assert(Localization.Translate("Accept", Localization.English) == "Accept", "english localization returns the english string");
+    Assert(Localization.Translate("Accept", Localization.Vietnamese) == "Chấp nhận", "vietnamese localization translates known keys");
+    Assert(Localization.Translate("Missing", Localization.Vietnamese) == "Missing", "unknown keys fall back to the key");
+    Assert(Localization.Normalize("VI") == Localization.Vietnamese && Localization.Normalize(null) == Localization.English, "language codes are normalized");
+    Assert(Localization.Keys.All(key => Localization.Translate(key, Localization.Vietnamese).Length > 0), "every localized key has a vietnamese string");
+
+    var store = TempPreferences();
+    var viewModel = new MainViewModel(new SlowLcuClient(), new LocalDiagnosticLog(), store);
+    Assert(viewModel.SelectedLanguageCode == Localization.English, "language defaults to english");
+    viewModel.SelectedLanguage = "Tiếng Việt";
+    Assert(viewModel.SelectedLanguageCode == Localization.Vietnamese, "selecting vietnamese switches the language code");
+    Assert(store.Load().Language == Localization.Vietnamese, "language persists as a local preference");
+}
+
+static void AssertLcuEventStreamParsesEvents()
+{
+    Assert(LcuEventStream.SubscribeAll == "[5,\"OnJsonApiEvent\"]", "event stream subscribes to all LCU events");
+    Assert(LcuEventStream.IsLcuEvent("[8,\"OnJsonApiEvent\",{\"uri\":\"/lol-gameflow/v1/session\",\"eventType\":\"Update\",\"data\":{}}]"), "event stream recognizes LCU events");
+    Assert(!LcuEventStream.IsLcuEvent("[5,\"OnJsonApiEvent\"]"), "event stream ignores subscription echoes");
+    Assert(!LcuEventStream.IsLcuEvent("not json"), "event stream ignores malformed messages");
+    var connection = new LcuConnection(new Uri("https://127.0.0.1:55888/"), new System.Net.Http.Headers.AuthenticationHeaderValue("Basic", "x"));
+    Assert(LcuEventStream.WebSocketUri(connection).ToString() == "wss://127.0.0.1:55888/", "event stream uses the LCU websocket scheme");
+
+    var viewModel = new MainViewModel(new SlowLcuClient(), new LocalDiagnosticLog(), TempPreferences());
+    viewModel.RequestRefresh();
+    viewModel.RequestRefresh();
+    var signal = (TaskCompletionSource)typeof(MainViewModel)
+        .GetField("_refreshSignal", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+        .GetValue(viewModel)!;
+    Assert(signal.Task.IsCompleted, "refresh request wakes the poll loop");
+}
+
+sealed class FakeStartupRegistration : IStartupRegistration
+{
+    public bool Enabled { get; private set; }
+    public int ApplyCount { get; private set; }
+
+    public bool IsEnabled() => Enabled;
+
+    public bool TryApply(bool enabled, string? executablePath, Action<string, Exception>? onError = null)
+    {
+        Enabled = enabled;
+        ApplyCount++;
+        return true;
+    }
+
+    public string? ResolveExecutablePath() => @"C:\Pickwise\Pickwise.exe";
+}
+
 sealed class ModeAwareLcuClient(LcuSnapshot? snapshot = null) : ILcuClient
 {
     public GameMode? CreatedMode { get; private set; }
@@ -1681,13 +1957,19 @@ sealed class FiveVFiveLcuClient(
     bool completed = false,
     IReadOnlyList<int>? pickable = null,
     IReadOnlyList<int>? disabled = null,
-    IReadOnlyList<ChampionTradeRequest>? trades = null) : ILcuClient
+    IReadOnlyList<ChampionTradeRequest>? trades = null,
+    IReadOnlyList<RunePage>? runePages = null,
+    ChampionMastery? mastery = null,
+    RankedSummary? ranked = null) : ILcuClient
 {
     public int? DeclaredChampionId { get; private set; }
     public int? PickedChampionId { get; private set; }
     public int? BannedChampionId { get; private set; }
     public int? AcceptedTradeId { get; private set; }
     public int? DeclinedTradeId { get; private set; }
+    public int? AppliedSpell1 { get; private set; }
+    public int? AppliedSpell2 { get; private set; }
+    public long? SelectedRunePageId { get; private set; }
 
     public Task<LcuSnapshot> GetSnapshotAsync(CancellationToken cancellationToken)
     {
@@ -1706,11 +1988,13 @@ sealed class FiveVFiveLcuClient(
             AllowRerolling: false,
             AllowSubsetChampionPicks: false);
         var gameflow = new GameflowSession(new GameflowGameData(new GameflowQueue(400, 400, "CLASSIC")));
-        return Task.FromResult(new LcuSnapshot(AppPhase.ChampionSelect, null, null, session, gameflow, null, [], pickable ?? [103], disabled ?? [], trades ?? [], "5v5"));
+        var summoner = new CurrentSummoner(1, "Local", "Local", "NA1", 30, 11, "local-puuid");
+        return Task.FromResult(new LcuSnapshot(AppPhase.ChampionSelect, summoner, null, session, gameflow, null, [], pickable ?? [103], disabled ?? [], trades ?? [], "5v5"));
     }
 
     public Task<SummonerProfile?> GetSummonerProfileAsync(long summonerId, CancellationToken cancellationToken) => Task.FromResult<SummonerProfile?>(null);
-    public Task<RankedSummary?> GetRankedSummaryAsync(long summonerId, CancellationToken cancellationToken) => Task.FromResult<RankedSummary?>(null);
+    public Task<RankedSummary?> GetRankedSummaryAsync(long summonerId, CancellationToken cancellationToken) => Task.FromResult(ranked);
+    public Task<ChampionMastery?> GetChampionMasteryAsync(int championId, CancellationToken cancellationToken) => Task.FromResult(mastery);
     public Task SendFriendRequestAsync(LobbyMember member, CancellationToken cancellationToken) => Task.CompletedTask;
     public Task AcceptReadyCheckAsync(CancellationToken cancellationToken) => Task.CompletedTask;
     public Task DeclineReadyCheckAsync(CancellationToken cancellationToken) => Task.CompletedTask;
@@ -1733,6 +2017,19 @@ sealed class FiveVFiveLcuClient(
         return Task.CompletedTask;
     }
     public Task SwapBenchChampionAsync(int championId, CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task<IReadOnlyList<RunePage>> GetRunePagesAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(runePages ?? []);
+    public Task ApplySummonerSpellsAsync(int spell1Id, int spell2Id, CancellationToken cancellationToken)
+    {
+        AppliedSpell1 = spell1Id;
+        AppliedSpell2 = spell2Id;
+        return Task.CompletedTask;
+    }
+    public Task SelectRunePageAsync(long pageId, CancellationToken cancellationToken)
+    {
+        SelectedRunePageId = pageId;
+        return Task.CompletedTask;
+    }
     public Task AcceptTradeAsync(int tradeId, CancellationToken cancellationToken)
     {
         AcceptedTradeId = tradeId;

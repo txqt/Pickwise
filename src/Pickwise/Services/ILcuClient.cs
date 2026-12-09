@@ -11,7 +11,11 @@ public interface ILcuClient
     Task<ActiveGameState?> GetActiveGameAsync(CancellationToken cancellationToken) => Task.FromResult<ActiveGameState?>(null);
     Task<SummonerProfile?> GetSummonerProfileAsync(long summonerId, CancellationToken cancellationToken);
     Task<RankedSummary?> GetRankedSummaryAsync(long summonerId, CancellationToken cancellationToken);
+    Task<ChampionMastery?> GetChampionMasteryAsync(int championId, CancellationToken cancellationToken) => Task.FromResult<ChampionMastery?>(null);
     Task<IReadOnlyList<MatchHistoryEntry>> GetMatchHistoryAsync(string puuid, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<MatchHistoryEntry>>([]);
+    Task<IReadOnlyList<RunePage>> GetRunePagesAsync(CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<RunePage>>([]);
+    Task ApplySummonerSpellsAsync(int spell1Id, int spell2Id, CancellationToken cancellationToken) => Task.CompletedTask;
+    Task SelectRunePageAsync(long pageId, CancellationToken cancellationToken) => Task.CompletedTask;
     Task SendFriendRequestAsync(LobbyMember member, CancellationToken cancellationToken);
     Task AcceptReadyCheckAsync(CancellationToken cancellationToken);
     Task DeclineReadyCheckAsync(CancellationToken cancellationToken);

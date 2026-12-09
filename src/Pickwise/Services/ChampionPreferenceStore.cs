@@ -47,4 +47,6 @@ public sealed class ChampionPreferences
     public bool OverrideQuickplaySpells { get; set; }
     public ulong QuickplaySpell1 { get; set; } = 14;
     public ulong QuickplaySpell2 { get; set; } = 4;
+    public bool StartWithWindows { get; set; }
+    public string Language { get; set; } = Localization.English;
 }

@@ -1,6 +1,7 @@
 using Avalonia;
 using Pickwise.Services;
 using System;
+using Velopack;
 
 namespace Pickwise;
 
@@ -11,6 +12,9 @@ sealed class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        VelopackApp.Build()
+            .SetAppUserModelId("velopack.Pickwise")
+            .Run();
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
         {
             if (e.ExceptionObject is Exception exception)

@@ -31,10 +31,11 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
     {
         try
         {
-            var connection = TryGetConnection();
+            var connection = LcuConnection.Locate();
             if (connection is null)
             {
                 _championInventoryBySummoner.Clear();
+                _summonerProfiles.Clear();
                 _availabilitySummonerId = null;
                 _connectionKey = null;
                 _actionChampionIds = new Dictionary<int, int>();
@@ -44,7 +45,9 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
             var connectionKey = $"{connection.BaseUri}|{connection.Authorization.Parameter}";
             if (_connectionKey is not null && !string.Equals(_connectionKey, connectionKey, StringComparison.Ordinal))
             {
+                // League Client restarted or another account signed in: drop per-connection caches.
                 _championInventoryBySummoner.Clear();
+                _summonerProfiles.Clear();
                 _availabilitySummonerId = null;
                 _actionChampionIds = new Dictionary<int, int>();
             }
@@ -67,13 +70,14 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
             var ready = await GetOrNull<ReadyCheckState>("lol-matchmaking/v1/ready-check", cancellationToken);
             var lobby = await GetOrNull<LobbyState>("lol-lobby/v2/lobby", cancellationToken);
             var gameflow = await GetOrNull<GameflowSession>("lol-gameflow/v1/session", cancellationToken);
+            var matchmaking = await GetOrNull<MatchmakingState>("lol-lobby/v2/lobby/matchmaking/search-state", cancellationToken);
             var lobbyMembers = lobby?.Members is { Count: > 0 } members
                 ? members
                 : await GetListOrEmpty<LobbyMember>("lol-lobby/v2/lobby/members", cancellationToken);
             lobbyMembers = await EnrichLobbyMembersAsync(lobbyMembers, cancellationToken);
             if (ready?.NeedsResponse == true)
             {
-                return new(AppPhase.ReadyCheck, summoner, ready, null, null, lobby, lobbyMembers, [], [], [], "Match found");
+                return new(AppPhase.ReadyCheck, summoner, ready, null, null, lobby, lobbyMembers, [], [], [], "Match found", Matchmaking: matchmaking);
             }
 
             var championSelect = await GetOrNull<ChampionSelectSession>("lol-champ-select/v1/session", cancellationToken);
@@ -107,7 +111,7 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
                 return new(AppPhase.ActiveGame, summoner, ready, null, gameflow, lobby, lobbyMembers, [], [], [], "In game", activeGame);
             }
 
-            return new(AppPhase.Connected, summoner, ready, null, null, lobby, lobbyMembers, [], [], [], "Connected");
+            return new(AppPhase.Connected, summoner, ready, null, null, lobby, lobbyMembers, [], [], [], "Connected", Matchmaking: matchmaking);
         }
         catch (OperationCanceledException)
         {
@@ -396,6 +400,9 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
             : new RankedSummary($"{queue.QueueType}: {queue.Tier} {queue.Rank} - {queue.LeaguePoints ?? 0} LP");
     }
 
+    public Task<ChampionMastery?> GetChampionMasteryAsync(int championId, CancellationToken cancellationToken) =>
+        GetOrNull<ChampionMastery>($"lol-champion-mastery/v1/local-player/champion-mastery/{championId}", cancellationToken);
+
     public async Task<IReadOnlyList<MatchHistoryEntry>> GetMatchHistoryAsync(string puuid, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(puuid))
@@ -422,6 +429,34 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
         }
 
         return entries.Take(MatchHistorySampleSize).ToList();
+    }
+
+    public async Task<IReadOnlyList<RunePage>> GetRunePagesAsync(CancellationToken cancellationToken)
+    {
+        var pages = await GetListOrEmpty<RunePage>("lol-perks/v1/pages", cancellationToken);
+        return pages.Where(page => page.Id > 0).ToList();
+    }
+
+    public async Task ApplySummonerSpellsAsync(int spell1Id, int spell2Id, CancellationToken cancellationToken)
+    {
+        using var response = await SendJsonAsync(
+            HttpMethod.Patch,
+            "lol-champ-select/v1/session/my-selection",
+            new { spell1Id, spell2Id },
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        _log.Info($"Summoner spells applied by Player Command: {spell1Id}/{spell2Id}");
+    }
+
+    public async Task SelectRunePageAsync(long pageId, CancellationToken cancellationToken)
+    {
+        using var response = await SendJsonAsync(
+            HttpMethod.Put,
+            "lol-perks/v1/currentpage",
+            new { id = pageId },
+            cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        _log.Info($"Rune page selected by Player Command: id={pageId}");
     }
 
     public async Task SendFriendRequestAsync(LobbyMember member, CancellationToken cancellationToken)
@@ -810,13 +845,16 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
 
     private HttpRequestMessage CreateRequest(HttpMethod method, string endpoint)
     {
-        var connection = TryGetConnection() ?? throw new InvalidOperationException("League Client lockfile is not available.");
+        var connection = LcuConnection.Locate() ?? throw new InvalidOperationException("League Client lockfile is not available.");
         var request = new HttpRequestMessage(method, new Uri(connection.BaseUri, endpoint));
         request.Headers.Authorization = connection.Authorization;
         return request;
     }
+}
 
-    private static LcuConnection? TryGetConnection()
+public sealed record LcuConnection(Uri BaseUri, AuthenticationHeaderValue Authorization)
+{
+    public static LcuConnection? Locate()
     {
         var process = Process.GetProcessesByName("LeagueClientUx")
             .FirstOrDefault(process => !string.IsNullOrWhiteSpace(process.MainModule?.FileName));
@@ -824,7 +862,7 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
         var lockfilePath = directory is null ? null : Path.Combine(directory, "lockfile");
 
         return lockfilePath is not null && File.Exists(lockfilePath)
-            ? LcuConnection.TryParse(ReadShared(lockfilePath))
+            ? TryParse(ReadShared(lockfilePath))
             : null;
     }
 
@@ -834,10 +872,7 @@ public sealed class KuncLcuClient : ILcuClient, IDisposable
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
     }
-}
 
-public sealed record LcuConnection(Uri BaseUri, AuthenticationHeaderValue Authorization)
-{
     public static LcuConnection? TryParse(string lockfile)
     {
         var parts = lockfile.Trim().Split(':');

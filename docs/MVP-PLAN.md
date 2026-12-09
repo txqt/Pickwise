@@ -21,7 +21,7 @@
 
 - In-game overlay.
 - Auto accept, auto pick, auto ban.
-- Meta, build, rune, and counter-pick features.
+- Meta, build, rune-page creation/editing, rune recommendations, and counter-pick features. Selecting an existing rune page is an explicit Player Command in scope.
 - Riot Web API fallback features.
 - Backend, cloud sync, telemetry.
 - Multi-game support.
